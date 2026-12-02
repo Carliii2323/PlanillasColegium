@@ -1,8 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { CONFIG } from './config'
+import { leerInformeCloud, type InformeCloud } from './lib/cloud'
 import { leerArchivoExcel, type HojaLeida } from './lib/excel'
 import { descargar, generarPdf, generarZip, nombrePdf, prepararDescargas } from './lib/pdf-navegador'
 import { procesarHojas, type ArchivoNoReconocido, type PlanillaCurso } from './lib/procesar'
+
+/** Opción "Lleva Calificación Global" de un curso y su informe Cloud. */
+interface OpcionGlobal {
+  activa: boolean
+  informe?: InformeCloud
+  error?: string
+  leyendo?: boolean
+}
+
+/** Un curso que lleva Global no se puede descargar hasta que el informe Cloud esté bien. */
+const faltaCloud = (p: PlanillaCurso, opcion: OpcionGlobal | undefined) =>
+  Boolean(opcion?.activa) && p.global?.ok !== true
 
 const CLAVE_COLEGIO = 'planillas.colegio'
 const CLAVE_DOCENTE = 'planillas.docente'
@@ -33,8 +46,16 @@ export default function App() {
   const [leyendo, setLeyendo] = useState(false)
   const [generando, setGenerando] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [globales, setGlobales] = useState<Record<string, OpcionGlobal>>({})
 
-  const { planillas, noReconocidos } = useMemo(() => procesarHojas(hojas), [hojas])
+  const informesCloud = useMemo(() => {
+    const informes = new Map<string, InformeCloud>()
+    for (const [id, opcion] of Object.entries(globales)) {
+      if (opcion.activa && opcion.informe) informes.set(id, opcion.informe)
+    }
+    return informes
+  }, [globales])
+  const { planillas, noReconocidos } = useMemo(() => procesarHojas(hojas, informesCloud), [hojas, informesCloud])
   const rechazados = [...erroresLectura, ...noReconocidos]
   const hayArchivos = hojas.length > 0 || erroresLectura.length > 0
 
@@ -67,6 +88,31 @@ export default function App() {
     setLeyendo(false)
   }
 
+  function activarGlobal(id: string, activa: boolean) {
+    setGlobales((previas) => ({ ...previas, [id]: { ...previas[id], activa } }))
+  }
+
+  async function adjuntarCloud(id: string, archivo: File) {
+    setGlobales((previas) => ({ ...previas, [id]: { activa: true, leyendo: true } }))
+    let informe: InformeCloud | undefined
+    let motivo: string | undefined
+    if (!/\.xlsx$/i.test(archivo.name)) {
+      motivo = 'el informe Cloud tiene que ser un Excel (.xlsx)'
+    } else {
+      try {
+        const leido = leerInformeCloud(archivo.name, await leerArchivoExcel(archivo.name, await archivo.arrayBuffer()))
+        if (typeof leido === 'string') motivo = leido
+        else informe = leido
+      } catch {
+        motivo = 'no se pudo leer; probá descargarlo de nuevo'
+      }
+    }
+    setGlobales((previas) => ({
+      ...previas,
+      [id]: { activa: true, informe, error: motivo && `${archivo.name}: ${motivo}.` },
+    }))
+  }
+
   const opciones = () => ({ colegio: colegio.trim(), docente: docente.trim(), anio: anio.trim(), fecha: new Date() })
 
   async function descargarCurso(p: PlanillaCurso) {
@@ -96,6 +142,7 @@ export default function App() {
   function quitarArchivos() {
     setHojas([])
     setErroresLectura([])
+    setGlobales({})
     setError(null)
   }
 
@@ -182,9 +229,12 @@ export default function App() {
       {planillas.length > 0 && (
         <ListaCursos
           planillas={planillas}
+          globales={globales}
           generando={generando}
           alDescargar={descargarCurso}
           alDescargarTodos={descargarTodos}
+          alActivarGlobal={activarGlobal}
+          alAdjuntarCloud={adjuntarCloud}
         />
       )}
 
@@ -308,12 +358,16 @@ function ZonaArchivos({ leyendo, alSoltar }: { leyendo: boolean; alSoltar: (arch
 
 function ListaCursos(props: {
   planillas: PlanillaCurso[]
+  globales: Record<string, OpcionGlobal>
   generando: string | null
   alDescargar: (p: PlanillaCurso) => void
   alDescargarTodos: () => void
+  alActivarGlobal: (id: string, activa: boolean) => void
+  alAdjuntarCloud: (id: string, archivo: File) => void
 }) {
-  const { planillas, generando, alDescargar, alDescargarTodos } = props
+  const { planillas, globales, generando, alDescargar, alDescargarTodos, alActivarGlobal, alAdjuntarCloud } = props
   const ocupado = generando !== null
+  const pendientes = planillas.filter((p) => faltaCloud(p, globales[p.id])).length
 
   return (
     <section aria-labelledby="titulo-cursos" className="mt-12">
@@ -322,9 +376,16 @@ function ListaCursos(props: {
           {planillas.length === 1 ? 'Un curso listo' : `${planillas.length} cursos listos`}
         </h2>
         {planillas.length > 1 && (
-          <BotonTinta onClick={alDescargarTodos} disabled={ocupado}>
-            {generando === 'todos' ? 'Generando…' : 'Descargar todos (.zip)'}
-          </BotonTinta>
+          <div className="flex flex-wrap items-baseline gap-3">
+            {pendientes > 0 && (
+              <span className="text-sm text-corrector">
+                {pendientes === 1 ? 'A un curso' : `A ${pendientes} cursos`} le falta el informe Cloud
+              </span>
+            )}
+            <BotonTinta onClick={alDescargarTodos} disabled={ocupado || pendientes > 0}>
+              {generando === 'todos' ? 'Generando…' : 'Descargar todos (.zip)'}
+            </BotonTinta>
+          </div>
         )}
       </div>
 
@@ -349,6 +410,12 @@ function ListaCursos(props: {
                 <p className="text-lg leading-snug font-bold">{p.asignatura}</p>
                 <p className="text-lapiz">{p.curso}</p>
                 <Notas planilla={p} />
+                <CampoGlobal
+                  planilla={p}
+                  opcion={globales[p.id]}
+                  alActivar={(activa) => alActivarGlobal(p.id, activa)}
+                  alAdjuntar={(archivo) => alAdjuntarCloud(p.id, archivo)}
+                />
               </td>
               <td className="px-4 py-3 max-sm:block max-sm:pt-0">
                 <ul className="space-y-0.5">
@@ -369,7 +436,7 @@ function ListaCursos(props: {
                 <span className="text-base text-lapiz sm:sr-only"> estudiantes</span>
               </td>
               <td className="px-4 py-3 text-right max-sm:block max-sm:pt-0 max-sm:text-left">
-                <BotonTinta onClick={() => alDescargar(p)} disabled={ocupado}>
+                <BotonTinta onClick={() => alDescargar(p)} disabled={ocupado || faltaCloud(p, globales[p.id])}>
                   {generando === p.id ? 'Generando…' : 'Descargar PDF'}
                 </BotonTinta>
               </td>
@@ -399,6 +466,80 @@ function Notas({ planilla: p }: { planilla: PlanillaCurso }) {
         <li key={i}>{nota}</li>
       ))}
     </ul>
+  )
+}
+
+/** Casilla "Lleva Calificación Global" y, si está marcada, el informe Cloud del que sale. */
+function CampoGlobal(props: {
+  planilla: PlanillaCurso
+  opcion: OpcionGlobal | undefined
+  alActivar: (activa: boolean) => void
+  alAdjuntar: (archivo: File) => void
+}) {
+  const { planilla: p, opcion, alActivar, alAdjuntar } = props
+  const id = `global-${p.id}`
+  const resumen = opcion?.informe ? p.global : null
+
+  return (
+    <div className="mt-3 max-w-[60ch] text-sm">
+      <label htmlFor={id} className="inline-flex cursor-pointer items-center gap-2 font-bold">
+        <input
+          id={id}
+          type="checkbox"
+          checked={opcion?.activa ?? false}
+          onChange={(e) => alActivar(e.target.checked)}
+          className="size-4 accent-tinta"
+        />
+        Lleva Calificación Global
+      </label>
+
+      {opcion?.activa && (
+        <div className="mt-1.5 space-y-1 pl-6">
+          <p className="text-lapiz">Sale de la columna «{CONFIG.columnaGlobalCloud}» del informe Cloud.</p>
+          <label className="inline-block cursor-pointer font-bold text-tinta underline underline-offset-4 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-tinta hover:text-tinta-oscura">
+            <input
+              type="file"
+              accept=".xlsx"
+              className="sr-only"
+              onChange={(e) => {
+                const archivo = e.target.files?.[0]
+                if (archivo) alAdjuntar(archivo)
+                e.target.value = ''
+              }}
+            />
+            {opcion.informe ? 'Cambiar el informe Cloud' : 'Adjuntar el informe Cloud (.xlsx)'}
+          </label>
+
+          {opcion.leyendo && <p className="text-lapiz">Leyendo el informe…</p>}
+          {opcion.error && <p className="text-corrector">{opcion.error}</p>}
+          {!opcion.leyendo && !opcion.error && !opcion.informe && (
+            <p className="text-corrector">Falta adjuntar el informe Cloud para descargar este curso.</p>
+          )}
+          {resumen && !resumen.ok && (
+            <p className="text-corrector">
+              {resumen.archivo}: {resumen.motivo}.
+            </p>
+          )}
+          {resumen?.ok && (
+            <>
+              <p className="flex items-center gap-1.5 text-tinta">
+                <Tilde /> {resumen.archivo}: Global de {resumen.conNota} de {resumen.total} estudiantes.
+              </p>
+              {resumen.noEncontrados.length > 0 && (
+                <p className="text-corrector">
+                  No están en el informe (su final queda en blanco): {resumen.noEncontrados.join('; ')}.
+                </p>
+              )}
+              {resumen.sinNota.length > 0 && (
+                <p className="text-corrector">
+                  Sin nota en «{resumen.columna}» (su final queda en blanco): {resumen.sinNota.join('; ')}.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -23,7 +23,14 @@ Cada PDF tiene tres páginas apaisadas: Notas Definitivas, Periodo 1 y Periodo 2
 - En los períodos solo salen las columnas P, TER y R que tienen al menos una nota;
   PROCESO, RESULTADO y NF salen siempre.
 - Diciembre, Febrero, Marzo e Intensificación no van en la planilla.
-- No recalcula nada: copia las notas tal como vienen de Colegium (con coma decimal).
+- Copia las notas tal como vienen de Colegium (con coma decimal), salvo en Notas Definitivas:
+  - Agrega el **Promedio de cuatrimestre** (promedio de Periodo 1 y Periodo 2).
+  - Si el curso **lleva Calificación Global**, hay que adjuntar el informe Cloud: de ahí se toma
+    solo la columna «REC Calificación final» como Global (el nombre se cambia en `src/config.ts`). La Calificación final pasa a ser el promedio entre
+    el Promedio de cuatrimestre y la Global.
+  - La **Calificación final va en blanco** si no llega a 7 o si falta alguna nota.
+    La nota de aprobación y el redondeo se cambian en `src/config.ts`.
+  - La Calificación definitiva se copia como viene de Colegium.
 - Si un curso entra en una hoja achicando la letra, la achica (como "Ajustar a una página" de Excel);
   con más de ~42 estudiantes la tabla sigue en otra página y repite el encabezado.
 
@@ -47,8 +54,9 @@ npx tsx scripts/probar.ts salida/ ruta/a/los/*.xlsx
 
 | Archivo | Qué hace |
 | --- | --- |
-| `src/config.ts` | Textos fijos: títulos, estado que se incluye, tamaño de hoja |
+| `src/config.ts` | Textos fijos: títulos, estado que se incluye, nota de aprobación, redondeo, tamaño de hoja |
 | `src/lib/excel.ts` | Lee los .xlsx (read-excel-file) |
+| `src/lib/cloud.ts` | Lee la columna «REC Calificación final» (Calificación Global) del informe Cloud |
 | `src/lib/procesar.ts` | Reconoce cada archivo, agrupa por curso y arma las columnas del formato |
 | `src/lib/pdf.ts` | Diseña cada hoja del PDF (pdfmake) y calcula la escala para que entre |
 | `src/lib/pdf-navegador.ts` | Genera y descarga el PDF o el .zip en el navegador |
