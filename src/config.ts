@@ -14,8 +14,8 @@ export const CONFIG = {
    */
   redondeo: 'ninguno' as 'ninguno' | 'entero' | 'medio',
 
-  /** Columna del informe Cloud de la que sale la Calificación Global (no importan mayúsculas ni tildes). */
-  columnaGlobalCloud: 'REC Calificación final',
+  /** Columna de la Planilla final de Colegium con la Calificación Global (no importan mayúsculas ni tildes). */
+  columnaGlobal: 'REC Calificación final',
 
   /** Tamaño de hoja del PDF (siempre apaisado). */
   tamanoHoja: 'A4' as 'A4' | 'LETTER' | 'LEGAL',

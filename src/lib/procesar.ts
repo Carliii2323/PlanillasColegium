@@ -1,5 +1,4 @@
 import { CONFIG } from '../config'
-import type { FilaCloud, InformeCloud, TablaCloud } from './cloud'
 import type { Celda, HojaLeida } from './excel'
 import { limpiarCurso, limpiarEspacios, normalizar, separarNombre } from './texto'
 
@@ -32,26 +31,7 @@ export interface PlanillaCurso {
   excluidos: string[]
   avisos: string[]
   cantidadEstudiantes: number
-  /** Solo si se adjuntó un informe Cloud para la Calificación Global. */
-  global: ResumenGlobal | null
 }
-
-/** Cómo resultó tomar la Calificación Global del informe Cloud. */
-export type ResumenGlobal =
-  | {
-      ok: true
-      archivo: string
-      hoja: string
-      /** Columna del informe de la que salió la Global. */
-      columna: string
-      conNota: number
-      total: number
-      /** Estudiantes del curso que no aparecen en el informe. */
-      noEncontrados: string[]
-      /** Aparecen, pero sin una nota válida de 1 a 10 en esa columna. */
-      sinNota: string[]
-    }
-  | { ok: false; archivo: string; motivo: string }
 
 export interface ArchivoNoReconocido {
   archivo: string
@@ -117,6 +97,9 @@ function columnaDeFinal(encabezado: Celda) {
   const e = normalizar(encabezado)
   const m = e.match(/^periodo (\d+)$/)
   if (m) return item(`Calificación final - Periodo ${m[1]}`, true)
+  if (e.startsWith('promedio')) return item(CONFIG.textos.promedioCuatrimestre, true)
+  // Si en una materia sin Global la columna viene vacía, no sale.
+  if (e === normalizar(CONFIG.columnaGlobal)) return item(CONFIG.textos.calificacionGlobal)
   if (e === 'calificacion final') return clave('Calificación final')
   if (e.startsWith('definitiva')) return clave('Calificación definitiva')
   return null // Diciembre, Febrero, Marzo e Intensificación no van en el formato
@@ -239,136 +222,54 @@ const promedio = (notas: number[]) => notas.reduce((a, b) => a + b, 0) / notas.l
 const siAprueba = (nota: Valor): Valor =>
   esNota(nota) && nota >= CONFIG.notaAprobacion - 1e-9 ? nota : null
 
-/** "aguero emma sofia" y la misma clave con las palabras ordenadas, por si el informe pone el nombre primero. */
-function clavesDeNombre(nombre: string): [string, string] {
-  const clave = normalizar(nombre)
-  return [clave, clave.split(' ').sort().join(' ')]
-}
-
-interface BusquedaGlobal {
-  resumen: ResumenGlobal
-  notas: Map<string, Valor>
-}
-
-/** Busca a cada estudiante en el informe Cloud. Usa la hoja del informe donde aparecen más estudiantes del curso. */
-function buscarGlobal(informe: InformeCloud, estudiantes: Estudiante[]): BusquedaGlobal {
-  let mejor: { tabla: TablaCloud; filas: Map<string, FilaCloud>; encontrados: number } | null = null
-  for (const tabla of informe.tablas) {
-    const exactas = new Map<string, FilaCloud>()
-    const ordenadas = new Map<string, FilaCloud>()
-    for (const fila of tabla.filas) {
-      const [exacta, ordenada] = clavesDeNombre(fila.nombre)
-      exactas.set(exacta, fila)
-      ordenadas.set(ordenada, fila)
-    }
-    const filas = new Map<string, FilaCloud>()
-    for (const e of estudiantes) {
-      const [exacta, ordenada] = clavesDeNombre(e.clave)
-      const fila = exactas.get(exacta) ?? ordenadas.get(ordenada)
-      if (fila) filas.set(e.clave, fila)
-    }
-    if (!mejor || filas.size > mejor.encontrados) mejor = { tabla, filas, encontrados: filas.size }
-  }
-
-  if (!mejor || mejor.encontrados === 0) {
-    return {
-      resumen: {
-        ok: false,
-        archivo: informe.archivo,
-        motivo: 'ningún estudiante de este curso aparece en el informe; revisá que sea el del mismo curso',
-      },
-      notas: new Map(),
-    }
-  }
-
-  const nombre = (e: Estudiante) => [e.apellido, e.nombre].filter(Boolean).join(', ')
-  const notas = new Map<string, Valor>()
-  const noEncontrados: string[] = []
-  const sinNota: string[] = []
-  for (const e of estudiantes) {
-    const fila = mejor.filas.get(e.clave)
-    if (!fila) {
-      noEncontrados.push(nombre(e))
-      continue
-    }
-    const nota = aValor(fila.nota)
-    if (esNota(nota) && nota >= 1 && nota <= 10) notas.set(e.clave, nota)
-    else sinNota.push(nombre(e))
-  }
-  return {
-    resumen: {
-      ok: true,
-      archivo: informe.archivo,
-      hoja: mejor.tabla.hoja,
-      columna: mejor.tabla.columna,
-      conNota: notas.size,
-      total: estudiantes.length,
-      noEncontrados,
-      sinNota,
-    },
-    notas,
-  }
-}
-
-const columnaCalculada = (titulo: string): ColumnaOrigen => ({
-  titulo,
-  estilo: 'item',
-  alineacion: 'center',
-  siempre: true,
-  indice: -1,
-})
-
 /**
- * Notas Definitivas: agrega el Promedio de cuatrimestre (y la Calificación Global si hay
- * informe Cloud) antes de la Calificación final, y deja la final en blanco si no aprueba
- * o le falta alguna nota.
- *   Sin Global: la final es la de Colegium.
- *   Con Global: la final es el promedio entre el Promedio de cuatrimestre y la Global.
+ * Notas Definitivas. Las notas son las de Colegium: su Calificación final ya es el promedio
+ * entre el Promedio de cuatrimestre y la Global (REC). La final va en blanco si no llega a
+ * la nota de aprobación o si falta alguna nota (un período, el promedio o la Global).
+ * Una exportación vieja, sin la columna Promedio, lo calcula con los períodos.
  */
-function completarNotasDefinitivas(
-  h: HojaInterpretada,
-  informe: InformeCloud | undefined,
-): { hoja: HojaInterpretada; global: ResumenGlobal | null } {
-  const iFinal = h.columnas.findIndex((c) => c.titulo === 'Calificación final')
-  if (iFinal < 0) {
-    const global = informe
-      ? { ok: false as const, archivo: informe.archivo, motivo: 'la Planilla final de Colegium no trae la Calificación final' }
-      : null
-    return { hoja: h, global }
-  }
+function completarNotasDefinitivas(h: HojaInterpretada): HojaInterpretada {
+  const indice = (titulo: string) => h.columnas.findIndex((c) => c.titulo === titulo)
+  const iFinal = indice('Calificación final')
+  if (iFinal < 0) return h
+  const iPromedio = indice(CONFIG.textos.promedioCuatrimestre)
   const iPeriodos = h.columnas.flatMap((c, i) => (c.titulo.startsWith('Calificación final - Periodo') ? [i] : []))
-  const busqueda = informe ? buscarGlobal(informe, h.estudiantes) : null
-  const conGlobal = busqueda?.resumen.ok === true
-
-  const nuevas: ColumnaOrigen[] = []
-  if (iPeriodos.length > 0) nuevas.push(columnaCalculada(CONFIG.textos.promedioCuatrimestre))
-  if (conGlobal) nuevas.push(columnaCalculada(CONFIG.textos.calificacionGlobal))
+  // La Global solo se exige si el curso la tiene cargada (una materia sin Global la trae vacía).
+  const iGlobalColumna = indice(CONFIG.textos.calificacionGlobal)
+  const iGlobal = h.estudiantes.some((e) => esNota(e.valores[iGlobalColumna])) ? iGlobalColumna : -1
+  const calcularPromedio = iPromedio < 0 && iPeriodos.length > 0
+  const dondeVaPromedio = iGlobalColumna >= 0 ? iGlobalColumna : iFinal
 
   const estudiantes = h.estudiantes.map((e) => {
-    const deColegium = e.valores[iFinal]
     const periodos = iPeriodos.map((i) => e.valores[i])
-    // Sin columnas de período, el promedio de cuatrimestre es la final de Colegium (que ya es ese promedio).
-    const prom: Valor =
-      iPeriodos.length === 0
-        ? esNota(deColegium) ? redondearNota(deColegium) : null
-        : periodos.every(esNota) ? redondearNota(promedio(periodos)) : null
+    const deColegium = iPromedio >= 0 ? e.valores[iPromedio] : null
+    const promedioCalculado = periodos.length > 0 && periodos.every(esNota) ? promedio(periodos) : null
+    const prom = calcularPromedio ? promedioCalculado : deColegium
+    const necesarias = [
+      ...periodos,
+      ...(iPromedio >= 0 || calcularPromedio ? [prom] : []),
+      ...(iGlobal >= 0 ? [e.valores[iGlobal]] : []),
+    ]
+    const final = e.valores[iFinal]
 
-    const global = busqueda?.notas.get(e.clave) ?? null
-    let final: Valor
-    if (conGlobal) final = esNota(prom) && esNota(global) ? redondearNota(promedio([prom, global])) : null
-    else final = esNota(prom) && esNota(deColegium) ? redondearNota(deColegium) : null
-
-    const agregados = [...(iPeriodos.length > 0 ? [prom] : []), ...(conGlobal ? [global] : [])]
-    return {
-      ...e,
-      valores: [...e.valores.slice(0, iFinal), ...agregados, siAprueba(final), ...e.valores.slice(iFinal + 1)],
-    }
+    const valores = [...e.valores]
+    if (iPromedio >= 0) valores[iPromedio] = esNota(prom) ? redondearNota(prom) : prom
+    valores[iFinal] = necesarias.every(esNota) && esNota(final) ? siAprueba(redondearNota(final)) : null
+    if (calcularPromedio) valores.splice(dondeVaPromedio, 0, esNota(prom) ? redondearNota(prom) : null)
+    return { ...e, valores }
   })
 
-  return {
-    hoja: { ...h, columnas: [...h.columnas.slice(0, iFinal), ...nuevas, ...h.columnas.slice(iFinal)], estudiantes },
-    global: busqueda?.resumen ?? null,
+  const columnas = [...h.columnas]
+  if (calcularPromedio) {
+    columnas.splice(dondeVaPromedio, 0, {
+      titulo: CONFIG.textos.promedioCuatrimestre,
+      estilo: 'item',
+      alineacion: 'center',
+      siempre: true,
+      indice: -1,
+    })
   }
+  return { ...h, columnas, estudiantes }
 }
 
 function compararListas(a: HojaInterpretada, b: HojaInterpretada): string | null {
@@ -380,14 +281,8 @@ function compararListas(a: HojaInterpretada, b: HojaInterpretada): string | null
   return `La lista de estudiantes de ${tituloDeTipo(b.tipo)} no coincide con la de ${tituloDeTipo(a.tipo)}.`
 }
 
-/**
- * Reconoce las hojas, las agrupa por curso y arma las planillas con el formato.
- * `informesCloud` (por id de planilla) trae la Calificación Global de los cursos que la llevan.
- */
-export function procesarHojas(
-  hojas: HojaLeida[],
-  informesCloud: ReadonlyMap<string, InformeCloud> = new Map(),
-): ResultadoProceso {
+/** Reconoce las hojas, las agrupa por curso y arma las planillas con el formato. */
+export function procesarHojas(hojas: HojaLeida[]): ResultadoProceso {
   const noReconocidos: ArchivoNoReconocido[] = []
   const cursos = new Map<string, Map<string, HojaInterpretada>>()
   const avisos = new Map<string, string[]>()
@@ -439,27 +334,11 @@ export function procesarHojas(
     }
     if (hojasCurso.every((h) => h.estudiantes.length === 0)) avisosCurso.push('No hay estudiantes activos.')
 
-    const informe = informesCloud.get(id)
-    let global: ResumenGlobal | null = informe
-      ? { ok: false, archivo: informe.archivo, motivo: 'falta la Planilla final de Colegium (Notas Definitivas)' }
-      : null
-    const hojasPdf: HojaPlanilla[] = []
-    for (const h of hojasCurso) {
-      if (h.tipo.clase !== 'final') {
-        hojasPdf.push(construirHoja(h))
-        continue
-      }
-      const completa = completarNotasDefinitivas(h, informe)
-      global = completa.global
-      hojasPdf.push(construirHoja(completa.hoja))
-    }
-
     return {
       id,
       curso: hojasCurso[0].curso,
       asignatura: hojasCurso[0].asignatura,
-      global,
-      hojas: hojasPdf,
+      hojas: hojasCurso.map((h) => construirHoja(h.tipo.clase === 'final' ? completarNotasDefinitivas(h) : h)),
       faltantes,
       excluidos: [...new Set(hojasCurso.flatMap((h) => h.excluidos))].sort((a, b) => a.localeCompare(b, 'es')),
       avisos: avisosCurso,
